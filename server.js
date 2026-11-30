@@ -41,6 +41,21 @@ if (!SSO_SHARED_SECRET) {
 }
 
 const DATA_FILE = path.join(__dirname, 'data', 'data.json');
+// --- kit padrão dos BIs (30/11/2026) ---------------------------------------------------------------------------------
+// Cópia em disco do último sync: DESLIGADA por padrão. O Render (plano starter) não tem disco - o arquivo some quando a
+// instância reinicia - e o JSON.stringify do snapshot inteiro a cada sync dobrava a memória (o BI Comercial caía por
+// "heap out of memory" várias vezes por dia em nov/2026). PERSISTIR_DADOS=1 religa (só faz sentido com disco).
+const PERSISTIR_DADOS = process.env.PERSISTIR_DADOS === '1';
+const NOME_BI = "BI Operacional";
+// página de espera: servidor sem dados (acabou de reiniciar) ou montando o snapshot novo. Não é "usuário desativado".
+// Vinda do login único (doPortal) não recarrega sozinha: o token do Portal vale 60 s, o caminho é voltar ao Portal.
+function paginaEspera(montando, doPortal) {
+  const txt = montando ? `Os dados do ${NOME_BI} estão sendo atualizados. A página abre sozinha em alguns segundos.`
+    : doPortal ? `O ${NOME_BI} está carregando os dados. Volte ao <a href="${PORTAL_URL}">Portal</a> e abra de novo em 2 minutos.`
+      : `O ${NOME_BI} está carregando os dados. A página abre sozinha em instantes.`;
+  const recarga = doPortal ? '' : `<meta http-equiv="refresh" content="${montando ? 15 : 60}">`;
+  return `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${recarga}<title>${NOME_BI}</title><body style="font-family:system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#f6f5fa;color:#2d2640"><p style="max-width:420px;padding:24px;text-align:center;line-height:1.5">${txt}</p></body></html>`;
+}
 const TEMPLATE_PATH = path.join(__dirname, 'templates', 'dashboard_template.html');
 const LOGO_PATH = path.join(__dirname, 'logo_b64.txt');
 
@@ -245,6 +260,13 @@ function requireAuth(req, res, next) {
     res.clearCookie('session');
     return res.redirect('/login');
   }
+  // sem dados (reiniciou) ou montando o snapshot novo (kit padrão, 30/11/2026): não é usuário desativado - mantém a sessão
+  if (!latestData || latestData.atualizando) {
+    const montando = !!latestData;
+    res.set('Retry-After', montando ? '15' : '60');
+    if (req.method === 'GET' && !req.path.startsWith('/api/')) return res.status(503).send(paginaEspera(montando));
+    return res.status(503).json({ ok: false, motivo: montando ? 'atualizando' : 'sem_dados' });
+  }
   const usuario = usuarioAtivo(payload.email);
   if (!usuario) {
     res.clearCookie('session');
@@ -302,6 +324,11 @@ app.get('/sso', (req, res) => {
   }
   if (payload.sistema !== 'OPERACIONAL') return res.redirect('/login?erro=sso_sistema');
 
+  // sem dados (servidor acabou de reiniciar, kit padrão 30/11/2026): a lista de usuários ainda não chegou - não é desativado
+  if (!latestData) {
+    res.set('Retry-After', '120');
+    return res.status(503).send(paginaEspera(false, true));
+  }
   const usuario = usuarioAtivo(payload.email);
   if (!usuario) return res.redirect('/login?desativado=1');
 
@@ -313,9 +340,23 @@ app.get('/sso', (req, res) => {
 
 // --- sincronização (só o extract_op.ps1 / local_server.js do Ricardo chama isso) -------------
 
-app.post('/api/sync', express.json({ limit: '25mb' }), async (req, res) => {
+// kit padrão (30/11/2026): o segredo é conferido ANTES de ler o corpo e os dados grandes do snapshot anterior são soltos
+// antes de ler o novo (ficam os campos usuarios*, para o login único continuar) - antes os dois ficavam na memória ao
+// mesmo tempo. Enquanto o novo é montado (poucos segundos), as páginas mostram "atualizando". Limite 50mb (era 25mb).
+function exigeSegredoSync(req, res, next) {
   const secret = req.header('X-Sync-Secret');
   if (!secret || secret !== SYNC_SECRET) return res.status(403).json({ ok: false, error: 'Segredo de sincronização inválido.' });
+  next();
+}
+function soltaSnapshotAnterior(req, res, next) {
+  if (latestData) {
+    const leve = { syncedAt: latestData.syncedAt, atualizando: true };
+    for (const k of Object.keys(latestData)) if (/^usuarios/i.test(k)) leve[k] = latestData[k];
+    latestData = leve;
+  }
+  next();
+}
+app.post('/api/sync', exigeSegredoSync, soltaSnapshotAnterior, express.json({ limit: '50mb' }), async (req, res) => {
 
   const body = req.body || {};
   try {
@@ -346,7 +387,7 @@ app.post('/api/sync', express.json({ limit: '25mb' }), async (req, res) => {
 
     cacheDados.clear();
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(latestData));
+    if (PERSISTIR_DADOS) fs.writeFileSync(DATA_FILE, JSON.stringify(latestData));
 
     console.log(`Sincronizado às ${latestData.syncedAt} — ${usuarios.length} usuários, ${latestData.pedidos.length} pedidos.`);
     res.json({ ok: true, syncedAt: latestData.syncedAt, usuarios: usuarios.length, pedidos: latestData.pedidos.length });
@@ -367,7 +408,7 @@ app.post('/api/sync-inad', express.json({ limit: '25mb' }), (req, res) => {
   try {
     latestInad = { mira: det.mira, aqt: det.aqt, meta: body.meta || {}, syncedAt: new Date().toISOString() };
     fs.mkdirSync(path.dirname(INAD_FILE), { recursive: true });
-    fs.writeFileSync(INAD_FILE, JSON.stringify(latestInad));
+    if (PERSISTIR_DADOS) fs.writeFileSync(INAD_FILE, JSON.stringify(latestInad));
     res.json({ ok: true, syncedAt: latestInad.syncedAt, mira: det.mira.length, aqt: det.aqt.length });
     liberaMemoria();
   } catch (err) {
@@ -404,7 +445,7 @@ app.post('/api/sync-titulos', express.json({ limit: '25mb' }), (req, res) => {
   try {
     latestTitulos = { meta: body.meta || {}, lojas: body.lojas, linhas: body.linhas, syncedAt: new Date().toISOString() };
     fs.mkdirSync(path.dirname(TITULOS_FILE), { recursive: true });
-    fs.writeFileSync(TITULOS_FILE, JSON.stringify(latestTitulos));
+    if (PERSISTIR_DADOS) fs.writeFileSync(TITULOS_FILE, JSON.stringify(latestTitulos));
     res.json({ ok: true, syncedAt: latestTitulos.syncedAt, linhas: body.linhas.length, lojas: Object.keys(body.lojas).length });
     liberaMemoria();
   } catch (err) {
@@ -434,7 +475,7 @@ app.post('/api/sync-rastreio', express.json({ limit: '25mb' }), (req, res) => {
   try {
     latestRastreio = { envios: body.envios, cobertura: body.cobertura, meta: body.meta || {}, syncedAt: new Date().toISOString() };
     fs.mkdirSync(path.dirname(RASTREIO_FILE), { recursive: true });
-    fs.writeFileSync(RASTREIO_FILE, JSON.stringify(latestRastreio));
+    if (PERSISTIR_DADOS) fs.writeFileSync(RASTREIO_FILE, JSON.stringify(latestRastreio));
     res.json({ ok: true, syncedAt: latestRastreio.syncedAt, envios: body.envios.length, cobertura: body.cobertura.length });
     liberaMemoria();
   } catch (err) {
@@ -465,7 +506,7 @@ app.post('/api/sync-iccid', express.raw({ type: 'application/octet-stream', limi
     P.syncedAt = new Date().toISOString();
     latestIccid = P;
     fs.mkdirSync(path.dirname(ICCID_FILE), { recursive: true });
-    fs.writeFileSync(ICCID_FILE, req.body);
+    if (PERSISTIR_DADOS) fs.writeFileSync(ICCID_FILE, req.body);
     res.json({ ok: true, syncedAt: P.syncedAt, chips: P.pos.length });
     liberaMemoria();
   } catch (err) {
@@ -570,7 +611,7 @@ app.get('/login', (req, res) => {
 
 app.get('/', requireAuth, (req, res) => {
   if (!latestData) {
-    return res.status(503).send('Ainda não há dados sincronizados neste servidor. Peça para o Ricardo rodar a atualização local.');
+    return res.status(503).send(paginaEspera(false));
   }
 
   const allowed = empresasDoUsuario(req.userEmail);
@@ -613,6 +654,9 @@ app.get('/', requireAuth, (req, res) => {
 require('./relatorios')(app, { requireAuth, abaLiberada, empresasDoUsuario, SYNC_SECRET, express, liberaMemoria, dataDir: path.join(__dirname, 'data') });
 
 app.get('/health', (req, res) => res.status(200).send('ok'));
+// estado do snapshot para o vigia da VM (kit padrão, 30/11/2026): só se há dados e de quando - nenhum dado de negócio
+// extras: envios separados que o servidor já tem (o vigia reenvia o que faltar depois de um reinício)
+app.get('/api/estado', (req, res) => res.json({ dados: !!(latestData && !latestData.atualizando), atualizando: !!(latestData && latestData.atualizando), syncedAt: latestData ? latestData.syncedAt || null : null, extras: { inad: !!latestInad, titulos: !!latestTitulos, rastreio: !!latestRastreio, iccid: !!latestIccid } }));
 
 app.listen(PORT, () => {
   console.log(`Backend do BI Operacional rodando na porta ${PORT}`);
