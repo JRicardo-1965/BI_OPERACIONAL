@@ -26,6 +26,14 @@ const zlib = require('zlib');
 const PORT = process.env.PORT || 3000;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const SYNC_SECRET = process.env.SYNC_SECRET;
+// SEG-07 (30/11/2026): segredo de máquina (VM -> servidor) pelo cabeçalho X-Sync-Secret, comparado em tempo
+// constante. Transição: ainda aceita ?secret= dos scripts antigos; sai depois que nenhum script usar mais.
+function segredoMaquinaOk(req) {
+  const recebido = req.get('X-Sync-Secret') || (typeof req.query.secret === 'string' ? req.query.secret : '');
+  if (!SYNC_SECRET || !recebido) return false;
+  const a = Buffer.from(String(recebido)), b = Buffer.from(String(SYNC_SECRET));
+  return a.length === b.length && require('crypto').timingSafeEqual(a, b);
+}
 // SSO_SHARED_SECRET habilita o login único vindo do Portal BI (rota /sso) - DIFERENTE do
 // SESSION_SECRET. Opcional no boot: a rota /sso só fica ativa quando estiver configurado.
 const SSO_SHARED_SECRET = process.env.SSO_SHARED_SECRET;
@@ -591,12 +599,12 @@ app.post('/api/registrar-aba', requireAuth, express.json(), (req, res) => {
 });
 
 app.get('/api/eventos-aba', (req, res) => {
-  if (req.query.secret !== SYNC_SECRET) return res.status(401).json({ ok: false, error: 'Não autorizado.' });
+  if (!segredoMaquinaOk(req)) return res.status(401).json({ ok: false, error: 'Não autorizado.' });
   res.json({ ok: true, eventos: eventosAba });
 });
 
 app.post('/api/eventos-aba/confirmar', express.json(), (req, res) => {
-  if (req.query.secret !== SYNC_SECRET) return res.status(401).json({ ok: false, error: 'Não autorizado.' });
+  if (!segredoMaquinaOk(req)) return res.status(401).json({ ok: false, error: 'Não autorizado.' });
   const ateId = Number((req.body && req.body.ateId) || 0);
   eventosAba = eventosAba.filter((e) => e.id > ateId);
   res.json({ ok: true, restantes: eventosAba.length });
